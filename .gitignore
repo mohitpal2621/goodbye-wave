@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+bin/
+obj/
+tools/preview/out/
+tools/hand/hi/
+*.log

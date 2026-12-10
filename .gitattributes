@@ -1,0 +1,11 @@
+# Line endings: shell and Python stay LF on every system, Windows batch files keep their CRLF bytes.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+linux/goodbye-wave text eol=lf
+*.ps1 text eol=crlf
+*.cs text eol=crlf
+*.cmd -text
+windows/README.txt -text
+*.png binary
+*.gif binary
