@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Goodbye Wave for Linux.
+
+    goodbye-wave            a 3D hand rises and waves goodbye, the screen fades to black,
+                            and the computer powers off
+    goodbye-wave --test     the same show, then everything comes back (no shutdown)
+    goodbye-wave --check    report what this desktop supports, without showing anything
+
+Esc or a click cancels at any moment before the power-off.
+Works on X11 and Wayland. Needs Python 3, PyGObject with GTK 3, and pycairo.
+"""
+
+import argparse
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import warnings
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+os.environ.setdefault("NO_AT_BRIDGE", "1")      # skip the accessibility bus lookup, it only adds a warning
+
+VERSION = "1.0.0"
+HERE = os.path.dirname(os.path.realpath(__file__))
+FRAMES_DIR = os.path.join(HERE, "frames")
+
+# The hand: 61 pre-rendered frames at 45 fps (open, one wave, close).
+FRAME_W, FRAME_H = 482, 407
+N_OPEN, N_LOOP, N_CLOSE = 15, 30, 16
+N_FRAMES = N_OPEN + N_LOOP + N_CLOSE
+FPS = 45.0
+
+# The timeline in seconds, the same motion as the Windows version.
+RISE, DROP = 0.42, 0.38
+WAVES = 2
+LOOP_START = RISE + N_OPEN / FPS
+CLOSE_START = LOOP_START + WAVES * N_LOOP / FPS
+DROP_START = CLOSE_START + N_CLOSE / FPS
+END = DROP_START + DROP
+DIM = 0.32                       # how dark the desktop gets while the hand waves
+FADE_START = DROP_START - 0.08
+FADE_TIME = 0.6
+HAND_SHARE = 0.28                # hand height as a share of the screen height
+
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "goodbye-wave")
+LOG_PATH = os.path.join(STATE_DIR, "wave.log")
+INHIBITED = "inhibited"
+
+
+def log(message):
+    line = "%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message)
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > 256 * 1024:
+            os.replace(LOG_PATH, LOG_PATH + ".old")
+        with open(LOG_PATH, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+    if sys.stderr is not None and sys.stderr.isatty():
+        sys.stderr.write(line)
+
+
+def frame_path(i):
+    return os.path.join(FRAMES_DIR, "f%03d.png" % i)
+
+
+def clamp01(x):
+    return 0.0 if x < 0 else (1.0 if x > 1 else x)
+
+
+def back_out(x, s=1.7):
+    x = clamp01(x) - 1
+    return 1 + x * x * ((s + 1) * x + s)
+
+
+def back_in(x, s=1.7):
+    x = clamp01(x)
+    return x * x * ((s + 1) * x - s)
+
+
+def smooth(x):
+    x = clamp01(x)
+    return x * x * (3 - 2 * x)
+
+
+def hand_at(t):
+    """Frame to show, and how far the arm is pushed below its docked spot (0 docked, 1 hidden)."""
+    if t < RISE:
+        return 0, 1 - back_out(t / RISE)
+    if t < LOOP_START:
+        return min(int((t - RISE) * FPS), N_OPEN - 1), 0.0
+    if t < CLOSE_START:
+        return N_OPEN + int((t - LOOP_START) * FPS) % N_LOOP, 0.0
+    if t < DROP_START:
+        return N_OPEN + N_LOOP + min(int((t - CLOSE_START) * FPS), N_CLOSE - 1), 0.0
+    return N_FRAMES - 1, back_in((t - DROP_START) / DROP)
+
+
+# ---------------------------------------------------------------- powering off
+
+def _system_bus():
+    from gi.repository import Gio
+    return Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+
+# systemd-logind and elogind, then ConsoleKit2
+POWER_SERVICES = (
+    ("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager"),
+    ("org.freedesktop.ConsoleKit", "/org/freedesktop/ConsoleKit/Manager", "org.freedesktop.ConsoleKit.Manager"),
+)
+
+
+def power_off(dry_run):
+    """Ask the system to power off. Returns None when it is on its way, INHIBITED when something
+    (such as a package install) is holding shutdown back for now, or an error message."""
+    if dry_run:
+        log("dry run: this is where the computer would power off")
+        return None
+    errors = []
+    try:
+        from gi.repository import GLib, Gio
+        bus = _system_bus()
+        for dest, path, iface in POWER_SERVICES:
+            try:
+                bus.call_sync(dest, path, iface, "PowerOff", GLib.Variant("(b)", (False,)), None,
+                              Gio.DBusCallFlags.NONE, 15000, None)
+                log("power-off requested through " + dest)
+                return None
+            except Exception as e:  # GLib.Error
+                msg = getattr(e, "message", None) or str(e)
+                if "inhibit" in msg.lower():
+                    log("power-off is held back for now: " + msg)
+                    return INHIBITED
+                errors.append("%s: %s" % (dest, msg))
+    except Exception as e:
+        errors.append("D-Bus: %s" % e)
+    # command-line fallbacks; these may ask for a password where the system requires one
+    for cmd in (["systemctl", "poweroff"], ["loginctl", "poweroff"], ["poweroff"], ["shutdown", "-h", "now"]):
+        if shutil.which(cmd[0]) is None:
+            continue
+        try:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=30, universal_newlines=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            errors.append("%s: %s" % (" ".join(cmd), e))
+            continue
+        if r.returncode == 0:
+            log("power-off requested with " + " ".join(cmd))
+            return None
+        out = (r.stdout or "").strip()
+        if "inhibit" in out.lower():
+            return INHIBITED
+        errors.append("%s: %s" % (" ".join(cmd), out or "exit code %d" % r.returncode))
+    log("could not power off: " + " | ".join(errors))
+    return "; ".join(errors) or "no way to power off was found"
+
+
+def can_power_off():
+    try:
+        from gi.repository import GLib, Gio
+        bus = _system_bus()
+        for dest, path, iface in POWER_SERVICES:
+            try:
+                r = bus.call_sync(dest, path, iface, "CanPowerOff", None, GLib.VariantType("(s)"),
+                                  Gio.DBusCallFlags.NONE, 5000, None)
+                answer = r.unpack()[0]
+                meaning = {"yes": "yes, no password needed", "challenge": "yes, after asking for your password",
+                           "no": "not allowed for this user", "na": "not available"}.get(answer, answer)
+                return "%s (%s)" % (meaning, dest.split(".")[-1])
+            except Exception:
+                continue
+    except Exception:
+        pass
+    found = [c for c in ("systemctl", "loginctl", "poweroff", "shutdown") if shutil.which(c)]
+    return "through " + ", ".join(found) if found else "no method found"
+
+
+# ---------------------------------------------------------------- the show
+
+# Desktops whose compositor draws the windows behind a see-through full-screen window.
+# Tiling compositors such as sway and Hyprland skip them, so there we draw over a screenshot instead.
+FULL_COMPOSITORS = ("gnome", "kde", "plasma", "unity", "budgie", "pantheon", "cinnamon", "mate", "xfce",
+                    "lxqt", "cosmic", "deepin", "ukui")
+
+
+def grim_snapshot(GdkPixbuf):
+    """The whole Wayland layout as one picture, through grim (wlroots-style compositors)."""
+    try:
+        r = subprocess.run(["grim", "-t", "ppm", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
+        if r.returncode != 0 or not r.stdout:
+            return None
+        loader = GdkPixbuf.PixbufLoader.new_with_type("pnm")
+        loader.write(r.stdout)
+        loader.close()
+        return loader.get_pixbuf()
+    except Exception as e:
+        log("grim screenshot failed: %s" % e)
+        return None
+
+
+class View:
+    """One full-screen window per monitor. The main one draws the hand."""
+
+    def __init__(self, show, index, monitor, has_hand, frozen):
+        Gtk, Gdk = show.Gtk, show.Gdk
+        self.show = show
+        self.has_hand = has_hand
+        self.frozen = frozen
+        self.last_rect = None
+        geo = monitor.get_geometry()
+        scale = max(1, monitor.get_scale_factor())
+        self.hand_scale = min(HAND_SHARE * geo.height / float(FRAME_H), 1.15 / scale)
+
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        win.set_title("Goodbye Wave")
+        win.set_decorated(False)
+        win.set_app_paintable(True)
+        win.set_skip_taskbar_hint(True)
+        win.set_skip_pager_hint(True)
+        win.set_keep_above(True)
+        if show.see_through:
+            win.set_visual(show.visual)
+        win.set_default_size(geo.width, geo.height)
+        win.move(geo.x, geo.y)
+        win.fullscreen_on_monitor(Gdk.Screen.get_default(), index)
+        win.add_events(Gdk.EventMask.KEY_PRESS_MASK | Gdk.EventMask.BUTTON_PRESS_MASK)
+        win.connect("realize", self.on_realize)
+        win.connect("draw", self.on_draw)
+        win.connect("key-press-event", show.on_key)
+        win.connect("button-press-event", show.on_click)
+        win.connect("delete-event", show.on_delete)
+        self.win = win
+
+    def on_realize(self, win):
+        Gdk = self.show.Gdk
+        gw = win.get_window()
+        try:
+            # on X11 the window shows what was already on screen until the first frame is drawn
+            gw.set_background_pattern(None)
+        except Exception:
+            pass
+        try:
+            gw.set_cursor(Gdk.Cursor.new_from_name(win.get_display(), "none"))
+        except Exception:
+            try:
+                gw.set_cursor(Gdk.Cursor.new_for_display(win.get_display(), Gdk.CursorType.BLANK_CURSOR))
+            except Exception:
+                pass
+
+    def hand_rect(self, w, h):
+        s = self.show
+        k = self.hand_scale
+        hw, hh = FRAME_W * k, FRAME_H * k
+        return (w - hw) / 2.0, h - hh + s.down * hh, hw, hh
+
+    def invalidate(self, full):
+        if full or not self.has_hand:
+            self.win.queue_draw()
+            return
+        # only the hand moved: redraw where it was and where it is
+        w, h = self.win.get_allocated_width(), self.win.get_allocated_height()
+        x, y, hw, hh = self.hand_rect(w, h)
+        rect = (int(x) - 2, int(y) - 2, int(hw) + 5, int(hh) + 5)
+        last = self.last_rect or rect
+        x0, y0 = min(rect[0], last[0]), min(rect[1], last[1])
+        x1 = max(rect[0] + rect[2], last[0] + last[2])
+        y1 = max(rect[1] + rect[3], last[1] + last[3])
+        self.last_rect = rect
+        self.win.queue_draw_area(x0, y0, x1 - x0, y1 - y0)
+
+    def on_draw(self, widget, cr):
+        s = self.show
+        cairo = s.cairo
+        w, h = widget.get_allocated_width(), widget.get_allocated_height()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        if self.frozen is not None:
+            cr.save()
+            cr.scale(w / float(self.frozen.get_width()), h / float(self.frozen.get_height()))
+            s.Gdk.cairo_set_source_pixbuf(cr, self.frozen, 0, 0)
+            cr.paint()
+            cr.restore()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            if s.veil > 0:
+                cr.set_source_rgba(0, 0, 0, s.veil)
+                cr.paint()
+        else:
+            cr.set_source_rgba(0, 0, 0, s.veil)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+        if self.has_hand and s.hand_on:
+            x, y, _, _ = self.hand_rect(w, h)
+            cr.save()
+            cr.translate(x, y)
+            cr.scale(self.hand_scale, self.hand_scale)
+            cr.set_source_surface(s.frame_surface(), 0, 0)
+            cr.get_source().set_filter(cairo.FILTER_GOOD)
+            cr.paint()
+            cr.restore()
+        if s.fade > 0:
+            cr.set_source_rgba(0, 0, 0, s.fade)
+            cr.paint()
+        if self.has_hand and s.message:
+            cr.set_source_rgba(1, 1, 1, 0.85)
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(max(16.0, h * 0.022))
+            ext = cr.text_extents(s.message)
+            cr.move_to((w - ext.width) / 2.0 - ext.x_bearing, h * 0.5)
+            cr.show_text(s.message)
+        return False
+
+
+class Show:
+    def __init__(self, Gtk, Gdk, GLib, GdkPixbuf, cairo, test, dry_run):
+        self.Gtk, self.Gdk, self.GLib, self.cairo = Gtk, Gdk, GLib, cairo
+        self.test, self.dry_run = test, dry_run
+        self.phase = "show"
+        self.marks = {}
+        self.t = 0.0
+        self.t0 = None
+        self.frame, self.down = 0, 1.0
+        self.veil = self.fade = 0.0
+        self.hand_on = True
+        self.message = None
+        self.exit_code = 0
+        self.powering_off = False
+
+        self.frames = [None] * N_FRAMES
+        self.frames[0] = cairo.ImageSurface.create_from_png(frame_path(0))
+        threading.Thread(target=self.load_frames, daemon=True).start()
+
+        display = Gdk.Display.get_default()
+        screen = Gdk.Screen.get_default()
+        self.visual = screen.get_rgba_visual()
+        self.see_through = self.visual is not None and screen.is_composited()
+        x11 = "X11" in type(display).__name__
+        desktop = (os.environ.get("XDG_CURRENT_DESKTOP") or "").lower()
+        n = display.get_n_monitors()
+        geos = [display.get_monitor(i).get_geometry() for i in range(n)]
+
+        # Draw over a photo of the screen where see-through would not show the apps behind.
+        layout = None
+        if not x11 and not any(k in desktop for k in FULL_COMPOSITORS) and shutil.which("grim"):
+            layout = grim_snapshot(GdkPixbuf)
+        mode = "see-through" if self.see_through else "plain"
+        if layout is not None:
+            mode = "screenshot (grim)"
+        elif x11 and not self.see_through:
+            mode = "screenshot (X11)"
+
+        main = self.main_monitor(display)
+        self.views = []
+        min_x, min_y = min(g.x for g in geos), min(g.y for g in geos)
+        span_w = max(g.x + g.width for g in geos) - min_x
+        for i in range(n):
+            g = geos[i]
+            frozen = None
+            try:
+                if layout is not None:
+                    k = layout.get_width() / float(max(1, span_w))
+                    x, y = int(round((g.x - min_x) * k)), int(round((g.y - min_y) * k))
+                    w = min(int(round(g.width * k)), layout.get_width() - x)
+                    h = min(int(round(g.height * k)), layout.get_height() - y)
+                    frozen = layout.new_subpixbuf(x, y, w, h)
+                elif x11 and not self.see_through:
+                    frozen = Gdk.pixbuf_get_from_window(Gdk.get_default_root_window(), g.x, g.y, g.width, g.height)
+            except Exception as e:
+                log("could not photograph monitor %d: %s" % (i, e))
+            self.views.append(View(self, i, display.get_monitor(i), i == main, frozen))
+        log("%s run on %s (%s), %d monitor(s), %s" % (
+            "test" if test else "real", type(display).__name__.replace("Display", "").replace("Gdk", "") or "?",
+            os.environ.get("XDG_CURRENT_DESKTOP") or "unknown desktop", n, mode))
+
+    @staticmethod
+    def main_monitor(display):
+        mon = display.get_primary_monitor()
+        if mon is None:
+            try:
+                _, x, y = display.get_default_seat().get_pointer().get_position()
+                mon = display.get_monitor_at_point(x, y)
+            except Exception:
+                mon = None
+        for i in range(display.get_n_monitors()):
+            if display.get_monitor(i) == mon:
+                return i
+        return 0
+
+    def load_frames(self):
+        for i in range(1, N_FRAMES):
+            try:
+                self.frames[i] = self.cairo.ImageSurface.create_from_png(frame_path(i))
+            except Exception as e:
+                log("could not load hand frame %d: %s" % (i, e))
+
+    def frame_surface(self):
+        i = self.frame
+        while i > 0 and self.frames[i] is None:
+            i -= 1
+        return self.frames[i]
+
+    def start(self):
+        main_view = None
+        for v in self.views:
+            if v.has_hand:
+                main_view = v
+            else:
+                v.win.show_all()
+        main_view = main_view or self.views[0]
+        main_view.win.show_all()
+        main_view.win.present()
+        main_view.win.add_tick_callback(self.on_tick)
+
+    # ------------------------------------------------ timeline
+
+    def enter(self, phase):
+        self.phase = phase
+        self.marks[phase] = self.t
+
+    def on_tick(self, widget, clock):
+        now = clock.get_frame_time() / 1e6
+        if self.t0 is None:
+            self.t0 = now
+        self.t = now - self.t0
+        before = (round(self.veil, 4), round(self.fade, 4), self.message, self.hand_on)
+        self.advance(self.t)
+        full = before != (round(self.veil, 4), round(self.fade, 4), self.message, self.hand_on)
+        for v in self.views:
+            v.invalidate(full)
+        return True
+
+    def advance(self, t):
+        if self.phase == "show":
+            self.frame, self.down = hand_at(t)
+            self.veil = DIM * smooth((t - 0.12) / 0.7)
+            self.fade = smooth((t - FADE_START) / FADE_TIME)
+            if t >= max(END, FADE_START + FADE_TIME) + 0.05:
+                if self.test:
+                    self.enter("back")
+                else:
+                    self.enter("off")
+                    self.request_power_off()
+        elif self.phase == "back":
+            # test run: lift the black away again and hand the desktop back
+            u = t - self.marks["back"]
+            self.hand_on = False
+            k = 1.0 - smooth((u - 0.15) / 0.45)
+            self.fade, self.veil = k, DIM * k
+            if u >= 0.65:
+                self.quit("test finished")
+        elif self.phase == "cancel":
+            u = t - self.marks["cancel"]
+            self.down = self.cancel_from + (1.0 - self.cancel_from) * back_in(u / 0.32)
+            k = 1.0 - smooth(u / 0.35)
+            self.veil, self.fade = self.cancel_veil * k, self.cancel_fade * k
+            if u >= 0.45:
+                self.quit("cancelled")
+
+    def request_power_off(self):
+        def work():
+            result = power_off(self.dry_run)
+            self.GLib.idle_add(self.after_power_off, result)
+        threading.Thread(target=work, daemon=True).start()
+
+    def after_power_off(self, result):
+        if result is None:
+            self.powering_off = True
+            # the system takes it from here; if it never does, give the screen back
+            self.GLib.timeout_add_seconds(3 if self.dry_run else 90, self.quit, "powering off did not finish")
+        elif result == INHIBITED:
+            # a package install or similar is running: wait for it, never cut it off
+            self.message = "Waiting for an update to finish, then powering off.  Esc cancels."
+            self.GLib.timeout_add_seconds(3, self.retry_power_off)
+        else:
+            self.message = "Could not power off: " + result[:120]
+            self.exit_code = 1
+            self.GLib.timeout_add_seconds(5, self.quit, "power-off failed")
+        return False
+
+    def retry_power_off(self):
+        if self.phase == "off" and not self.powering_off:
+            self.request_power_off()
+        return False
+
+    # ------------------------------------------------ input
+
+    def cancel(self, why):
+        if self.phase in ("cancel", "back") or self.powering_off:
+            return
+        if self.phase == "off":
+            self.quit("cancelled while waiting to power off")
+            return
+        self.cancel_from, self.cancel_veil, self.cancel_fade = self.down, self.veil, self.fade
+        self.enter("cancel")
+        log("cancelled with " + why)
+
+    def on_key(self, widget, event):
+        if event.keyval == self.Gdk.KEY_Escape:
+            self.cancel("Esc")
+        return True
+
+    def on_click(self, widget, event):
+        self.cancel("a click")
+        return True
+
+    def on_delete(self, widget, event):
+        self.cancel("a close request")
+        return True
+
+    def quit(self, why=None):
+        if why:
+            log("done: " + why)
+        self.Gtk.main_quit()
+        return False
+
+
+# ---------------------------------------------------------------- entry points
+
+def load_gtk():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gtk, Gdk, GLib, GdkPixbuf
+    import cairo
+    gi.require_foreign("cairo")
+    return Gtk, Gdk, GLib, GdkPixbuf, cairo
+
+
+def check():
+    ok = True
+    print("Goodbye Wave %s" % VERSION)
+    print("  session:     %s, desktop %s" % (os.environ.get("XDG_SESSION_TYPE") or "unknown",
+                                           os.environ.get("XDG_CURRENT_DESKTOP") or "unknown"))
+    try:
+        Gtk, Gdk, GLib, GdkPixbuf, cairo = load_gtk()
+        print("  GTK:         %d.%d.%d with pycairo %s" % (Gtk.get_major_version(), Gtk.get_minor_version(),
+                                                         Gtk.get_micro_version(), cairo.version))
+        display = Gdk.Display.get_default()
+        if display is None:
+            print("  display:     none (run this inside your desktop session)")
+            ok = False
+        else:
+            screen = Gdk.Screen.get_default()
+            see = screen.get_rgba_visual() is not None and screen.is_composited()
+            print("  display:     %s, %d monitor(s), %s overlay" % (type(display).__name__.replace("Display", ""),
+                                                                   display.get_n_monitors(),
+                                                                   "see-through" if see else "frozen-screen"))
+    except Exception as e:
+        print("  GTK:         missing (%s)" % e)
+        ok = False
+    frames = all(os.path.exists(frame_path(i)) for i in range(N_FRAMES))
+    print("  hand frames: %s" % ("ok" if frames else "missing from " + FRAMES_DIR))
+    print("  power off:   %s" % can_power_off())
+    return 0 if ok and frames else 1
+
+
+def single_instance():
+    folder = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    try:
+        f = open(os.path.join(folder, "goodbye-wave-%d.lock" % os.getuid()), "w")
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        return None
+
+
+def main():
+    p = argparse.ArgumentParser(prog="goodbye-wave", description="Wave goodbye, fade to black, power off.")
+    p.add_argument("--test", action="store_true", help="play the show without shutting down")
+    p.add_argument("--check", action="store_true", help="report what this desktop supports")
+    p.add_argument("--dry-run", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--version", action="version", version="goodbye-wave " + VERSION)
+    args = p.parse_args()
+    if args.check:
+        return check()
+
+    lock = single_instance()
+    if lock is None:
+        log("already running, this press is ignored")
+        return 0
+    try:
+        Gtk, Gdk, GLib, GdkPixbuf, cairo = load_gtk()
+        if Gdk.Display.get_default() is None:
+            raise RuntimeError("no display to draw on")
+        if not os.path.exists(frame_path(0)):
+            raise RuntimeError("hand frames missing from " + FRAMES_DIR)
+        show = Show(Gtk, Gdk, GLib, GdkPixbuf, cairo, args.test, args.dry_run)
+    except Exception as e:
+        log("no animation: %s" % e)
+        if args.test:
+            sys.stderr.write("goodbye-wave: %s\n" % e)
+            return 1
+        # the animation is a bonus; the shutdown is the job
+        return 0 if power_off(args.dry_run) is None else 1
+    show.start()
+    Gtk.main()
+    return show.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())
